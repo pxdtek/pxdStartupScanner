@@ -1,0 +1,38 @@
+# Runs the script's off-screen checks in Windows PowerShell on a GitHub Windows machine: Send feedback (against a
+# stand-in desk, never the real one), the window chrome and remembered placement.
+name: Windows checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Script parses in Windows PowerShell
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path pxdStartupScanner.ps1), [ref]$null, [ref]$errors)
+          $errors | ForEach-Object { Write-Host "::error title=parse::$($_.Message) (line $($_.Extent.StartLineNumber))" }
+          if ($errors.Count) { throw "$($errors.Count) parse error(s)." }
+
+      - name: Send feedback
+        shell: powershell
+        run: |
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File tools\Test-Feedback.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Send feedback checks failed." }
+
+      - name: Window
+        shell: powershell
+        run: |
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File tools\Test-Window.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Window checks failed." }
