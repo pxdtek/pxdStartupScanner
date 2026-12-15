@@ -39,7 +39,7 @@ param(
     [switch]$ReadOnly
 )
 
-$script:PssVersion = '1.6.2'
+$script:PssVersion = '1.7.0'
 $script:PssAppId   = 'pxdStartupScanner'
 $script:PssUrl     = 'https://pxdtek.com/raw/pxdStartupScanner/pxdStartupScanner.ps1'
 $script:PssGitHubUrl = 'https://raw.githubusercontent.com/pxdtek/pxdStartupScanner/HEAD/pxdStartupScanner.ps1'   # fallback
@@ -3269,6 +3269,7 @@ function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
       <Button x:Name="BtnExport" DockPanel.Dock="Right" Margin="0">Export report</Button>
       <Button x:Name="BtnRescan" DockPanel.Dock="Right">Rescan</Button>
       <Button x:Name="BtnBackup" DockPanel.Dock="Right" ToolTip="Save or restore a full copy of the startup settings">Backup</Button>
+      <Button x:Name="BtnFeedback" DockPanel.Dock="Right" ToolTip="Report a problem, ask a question or suggest an idea at pxdtek.com/support. You get a ticket to follow.">Send feedback</Button>
     </DockPanel>
     <TextBlock x:Name="Banner" Grid.Row="2" Foreground="#FBBF24" Margin="0,0,0,6" TextWrapping="Wrap" Visibility="Collapsed"/>
     <TabControl x:Name="Tabs" Grid.Row="3" Background="Transparent" BorderThickness="0" Padding="0">
@@ -3410,7 +3411,7 @@ function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
     } catch {}
     $win.FindName('TitleVer').Text = "v$($script:PssVersion)" + $(if ($script:PssReadOnly) { '  -  read-only' } elseif ($script:PssInMemory) { '  -  in-memory' } else { '' })
     $ui = @{}
-    foreach ($n in 'SubTitle', 'Tiles', 'Search', 'SearchHint', 'HideMs', 'BtnClear', 'Facets', 'BootTestTab', 'BtLabel', 'BtnBtArm', 'BtnBtCancel', 'BtnBtRestart', 'BtState', 'BtnBtRefresh', 'BtGrid', 'BtnBtCompare', 'BtCompare', 'BtnExport', 'BtnBackup', 'BtnRescan', 'Banner', 'Grid', 'Detail', 'BtnLoc', 'BtnFile', 'BtnVt', 'BtnWeb', 'BtnCopy', 'BtnToggle', 'BtnDelete', 'BootGrid', 'DelayGrid', 'Tabs', 'UndoTab', 'UndoNote', 'UndoGrid', 'BtnUndoSel', 'BtnUndoFolder', 'BtnUndoRefresh', 'Status') { $ui[$n] = $win.FindName($n) }
+    foreach ($n in 'SubTitle', 'Tiles', 'Search', 'SearchHint', 'HideMs', 'BtnClear', 'Facets', 'BootTestTab', 'BtLabel', 'BtnBtArm', 'BtnBtCancel', 'BtnBtRestart', 'BtState', 'BtnBtRefresh', 'BtGrid', 'BtnBtCompare', 'BtCompare', 'BtnExport', 'BtnBackup', 'BtnFeedback', 'BtnRescan', 'Banner', 'Grid', 'Detail', 'BtnLoc', 'BtnFile', 'BtnVt', 'BtnWeb', 'BtnCopy', 'BtnToggle', 'BtnDelete', 'BootGrid', 'DelayGrid', 'Tabs', 'UndoTab', 'UndoNote', 'UndoGrid', 'BtnUndoSel', 'BtnUndoFolder', 'BtnUndoRefresh', 'Status') { $ui[$n] = $win.FindName($n) }
     $state = @{ Scan = $Scan; Job = $null }
 
     $bc = New-Object Windows.Media.BrushConverter
@@ -3693,6 +3694,8 @@ function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
         elseif (-not $r.Ok) { [void](Show-PssMessage $win $r.Message 'OK' 'Error') }
         if ($r.Message -notlike 'Read-only*' -and -not $state.Job) { & $startRescan }
     }
+    # pxd App Standard rule 7: report a problem or idea to pxd support, which opens a ticket to follow.
+    $ui.BtnFeedback.Add_Click({ try { Start-Process 'https://pxdtek.com/support' } catch { } })
     $ui.BtnBackup.Add_Click({
             $m = New-Object Windows.Controls.ContextMenu
             $items = @(
