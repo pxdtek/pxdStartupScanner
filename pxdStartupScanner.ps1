@@ -3121,6 +3121,248 @@ function Show-PssMessage($Owner, [string]$Text, [string]$Buttons = 'OK', [string
     return $result.Value
 }
 
+# ======================================================================================
+#  Send feedback (pxd App Standard rule 7)
+# ======================================================================================
+# Report a problem, ask a question or suggest an idea. Tickets go to pxd support (pxdtek.com/api/support/tickets)
+# with X-Pax: 1 and X-Pxd-App: 1, the same as from every other pxd app; the answer is a ticket number and a link,
+# remembered with a random install id in feedback.json in the settings folder. PXD_FEEDBACK_URL overrides the
+# address (tests). Diagnostics are this copy's version and mode, Windows and PowerShell, never scan results.
+
+$script:PssFeedbackUrl = 'https://pxdtek.com/api/support/tickets'
+$script:PssFeedbackKinds = @(@('bug', "Something's not working"), @('idea', 'An idea or feature request'), @('question', 'A question'), @('other', 'Something else'))
+
+function Get-PssFeedbackFile { Join-Path (Get-PssConfigDir) 'feedback.json' }
+
+function Get-PssFeedbackSaved {
+    try {
+        $f = Get-PssFeedbackFile
+        if (Test-Path -LiteralPath $f) {
+            $s = [IO.File]::ReadAllText($f) | ConvertFrom-Json
+            return [pscustomobject]@{ Install = [string]$s.Install; Tickets = @($s.Tickets | Where-Object { $_ }) }
+        }
+    } catch { }
+    return [pscustomobject]@{ Install = ''; Tickets = @() }
+}
+
+function Save-PssFeedbackSaved($Saved) {
+    try {
+        $f = Get-PssFeedbackFile
+        New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null
+        [IO.File]::WriteAllText($f, ([pscustomobject]@{ Install = $Saved.Install; Tickets = @($Saved.Tickets) } | ConvertTo-Json -Depth 4))
+    } catch { }   # not being able to remember a ticket mustn't lose it
+}
+
+function Get-PssFeedbackInstall {
+    $s = Get-PssFeedbackSaved
+    if (-not $s.Install) { $s.Install = [guid]::NewGuid().ToString('N').Substring(0, 16); Save-PssFeedbackSaved $s }
+    return $s.Install
+}
+
+function Get-PssFeedbackOs {
+    $v = [Environment]::OSVersion.Version
+    $arch = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
+    return "Windows $(if ($v.Build -ge 22000) { '11' } else { '10' }) ($($v.Major).$($v.Minor).$($v.Build)) $arch"
+}
+
+function Get-PssFeedbackDiagnostics {
+    $admin = try { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { $false }
+    $mode = if ($script:PssReadOnly) { 'read-only' } elseif ($script:PssInMemory) { 'in-memory (irm | iex)' } elseif ($script:PssSelfPath) { 'from a file' } else { 'in-memory' }
+    return (@(
+        "App: pxd Startup Scanner $($script:PssVersion)"
+        "OS: $(Get-PssFeedbackOs)"
+        "PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+        "Running: $mode, administrator: $(if ($admin) { 'yes' } else { 'no' })"
+    ) -join [Environment]::NewLine)
+}
+
+function Start-PssFeedbackSend([int]$Kind, [string]$Subject, [string]$Message, [string]$Name, [string]$Email, [bool]$Include) {
+    # Starts sending; returns @{ Task; Request }. Finish it with Complete-PssFeedbackSend once Task.IsCompleted.
+    Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $url = if ($env:PXD_FEEDBACK_URL) { $env:PXD_FEEDBACK_URL } else { $script:PssFeedbackUrl }
+    $req = [ordered]@{
+        app = 'pxd Startup Scanner'; appVersion = $script:PssVersion; os = (Get-PssFeedbackOs)
+        kind = $script:PssFeedbackKinds[[Math]::Max(0, [Math]::Min($Kind, 3))][0]; subject = $Subject.Trim(); message = $Message.Trim()
+        name = $Name.Trim(); email = $Email.Trim(); diagnostics = $(if ($Include) { Get-PssFeedbackDiagnostics } else { '' }); install = (Get-PssFeedbackInstall)
+    }
+    if (-not $script:PssFeedbackHttp) { $script:PssFeedbackHttp = New-Object Net.Http.HttpClient; $script:PssFeedbackHttp.Timeout = [TimeSpan]::FromSeconds(25) }
+    $msg = New-Object Net.Http.HttpRequestMessage ([Net.Http.HttpMethod]::Post), $url
+    $msg.Content = New-Object Net.Http.StringContent (([pscustomobject]$req | ConvertTo-Json -Compress)), ([Text.Encoding]::UTF8), 'application/json'
+    $msg.Headers.Add('X-Pax', '1'); $msg.Headers.Add('X-Pxd-App', '1')
+    [void]$msg.Headers.UserAgent.TryParseAdd("pxdFeedback/1 (pxd-Startup-Scanner/$($script:PssVersion))")
+    return @{ Task = $script:PssFeedbackHttp.SendAsync($msg); Request = $req }
+}
+
+function Complete-PssFeedbackSend($Sending) {
+    # Returns @{ Number; Link } or throws with a reason to show the person.
+    $t = $Sending.Task
+    if ($t.IsFaulted -or $t.IsCanceled) { throw "Couldn't reach pxd support. Check your internet connection and try again." }
+    $res = $t.Result
+    $a = $null
+    try { $a = $res.Content.ReadAsStringAsync().Result | ConvertFrom-Json } catch { }
+    $code = [int]$res.StatusCode
+    $res.Dispose()
+    if ($code -lt 200 -or $code -ge 300 -or -not $a -or [int]$a.number -le 0) {
+        if ($a -and $a.error) { throw [string]$a.error }
+        throw "pxd support didn't take it ($code). Try again in a little while."
+    }
+    $r = $Sending.Request
+    $subject = if ($r.subject) { $r.subject } else { $line = ($r.message -split "`n")[0].Trim(); if ($line.Length -gt 80) { $line.Substring(0, 80) + '...' } else { $line } }
+    $s = Get-PssFeedbackSaved
+    $s.Tickets = @([pscustomobject]@{ Number = [int]$a.number; Link = [string]$a.link; Subject = $subject; Utc = [DateTime]::UtcNow.ToString('o') }) + @($s.Tickets) | Select-Object -First 30
+    Save-PssFeedbackSaved $s
+    return @{ Number = [int]$a.number; Link = [string]$a.link }
+}
+
+function Open-PssFeedbackLink([string]$Link) {
+    $u = $null
+    if ([Uri]::TryCreate($Link, 'Absolute', [ref]$u) -and $u.Scheme -in 'https', 'http') { try { Start-Process $u.AbsoluteUri } catch { } }
+}
+
+function Show-PssFeedback($Owner, [string]$Snapshot) {
+    # The Send feedback window (one at a time). -Snapshot <png>: render it off-screen instead (self-test).
+    if (-not $Snapshot -and $script:PssFeedbackWin -and $script:PssFeedbackWin.IsLoaded) {
+        if ($script:PssFeedbackWin.WindowState -eq 'Minimized') { $script:PssFeedbackWin.WindowState = 'Normal' }
+        [void]$script:PssFeedbackWin.Activate(); return
+    }
+    $xamlText = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Send feedback - pxd Startup Scanner" Width="520" Height="700" MinWidth="440" MinHeight="540" ResizeMode="CanResize" WindowStyle="None"
+        Background="#0F1115" Foreground="#E6E8EE" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="38" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+  <Window.Resources>
+%STYLES%
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="#E6E8EE"/><Setter Property="Background" Value="#222734"/><Setter Property="BorderBrush" Value="#30364A"/>
+      <Setter Property="Padding" Value="18,6"/><Setter Property="Margin" Value="0,0,8,0"/><Setter Property="MinWidth" Value="84"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="5" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#2E3547"/></Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Accent" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="#2563EB"/><Setter Property="BorderBrush" Value="#2563EB"/><Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style TargetType="TextBox"><Setter Property="Background" Value="#171A21"/><Setter Property="Foreground" Value="#E6E8EE"/><Setter Property="BorderBrush" Value="#30364A"/><Setter Property="CaretBrush" Value="#E6E8EE"/><Setter Property="Padding" Value="6,4"/></Style>
+    <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#C9CEDA"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
+    <Style x:Key="Head" TargetType="TextBlock"><Setter Property="Foreground" Value="#8B93A5"/><Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,10,0,4"/></Style>
+    <Style x:Key="Note" TargetType="TextBlock"><Setter Property="Foreground" Value="#8B93A5"/><Setter Property="FontSize" Value="11.5"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+  </Window.Resources>
+  <Border x:Name="RootBorder" BorderBrush="#2A3040" BorderThickness="1">
+  <DockPanel>
+%TITLEBAR%
+  <Grid>
+  <DockPanel x:Name="FormPage" Margin="20,14,20,16">
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="FbCancel" IsCancel="True">Cancel</Button><Button x:Name="FbSend" Style="{StaticResource Accent}" Margin="0">Send</Button>
+    </StackPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="0,0,12,0">
+      <TextBlock Style="{StaticResource Note}" FontSize="12.5" Text="Report a problem, ask a question or suggest something. It goes straight to the developer, and you get a ticket to follow."/>
+      <TextBlock Style="{StaticResource Head}" Text="What's it about?"/>
+      <ComboBox x:Name="FbKind" MinHeight="30"/>
+      <TextBlock Style="{StaticResource Head}" Text="Subject (optional)"/>
+      <TextBox x:Name="FbSubject" MaxLength="140"/>
+      <TextBlock Style="{StaticResource Head}" Text="Message"/>
+      <TextBox x:Name="FbMessage" MaxLength="8000" Height="150" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+      <TextBlock Style="{StaticResource Note}" FontSize="11" Margin="0,3,0,0" Text="What happened, what you expected, and the steps to see it again"/>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <StackPanel><TextBlock Style="{StaticResource Head}" Text="Your name (optional)"/><TextBox x:Name="FbName" MaxLength="100"/></StackPanel>
+        <StackPanel Grid.Column="2"><TextBlock Style="{StaticResource Head}" Text="Your email (optional, for answers)"/><TextBox x:Name="FbEmail" MaxLength="200"/></StackPanel>
+      </Grid>
+      <Border Height="1" Background="#262B36" Margin="0,14,0,8"/>
+      <DockPanel>
+        <Button x:Name="FbPeek" DockPanel.Dock="Right" Padding="10,3" MinWidth="0" Margin="8,0,0,0" FontSize="12">See what's sent</Button>
+        <CheckBox x:Name="FbInclude" IsChecked="True">Include diagnostic info (app version, Windows and PowerShell)</CheckBox>
+      </DockPanel>
+      <TextBox x:Name="FbPeekText" IsReadOnly="True" FontFamily="Consolas" FontSize="11" Height="110" Margin="0,6,0,0" Visibility="Collapsed" TextWrapping="NoWrap" HorizontalScrollBarVisibility="Auto"/>
+      <TextBlock Style="{StaticResource Note}" FontSize="11" Margin="0,8,0,0" Text="Sent securely to pxd support. Your email is only used to answer you."/>
+      <TextBlock x:Name="FbError" Foreground="#FF7B7B" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+      <StackPanel x:Name="FbEarlier" Visibility="Collapsed"><TextBlock Style="{StaticResource Head}" Text="Your earlier tickets"/><WrapPanel x:Name="FbEarlierList"/></StackPanel>
+    </StackPanel></ScrollViewer>
+  </DockPanel>
+  <StackPanel x:Name="ThanksPage" Visibility="Collapsed" Margin="28,40,28,20" VerticalAlignment="Center">
+    <TextBlock Text="Thanks, it's sent" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+    <TextBlock x:Name="FbNumber" FontSize="34" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Center" Margin="0,4,0,8"/>
+    <TextBlock x:Name="FbThanksText" Style="{StaticResource Note}" FontSize="12.5" TextAlignment="Center"/>
+    <TextBox x:Name="FbLink" IsReadOnly="True" FontSize="12" Margin="0,10,0,14"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"><Button x:Name="FbOpen" Style="{StaticResource Accent}">Open my ticket</Button><Button x:Name="FbClose" Margin="0">Close</Button></StackPanel>
+  </StackPanel>
+  </Grid>
+  </DockPanel>
+  </Border>
+</Window>
+'@
+    $xamlText = $xamlText.Replace('%STYLES%', (Get-PssChromeXaml -Styles)).Replace('%TITLEBAR%', (Get-PssChromeXaml -Resizable))
+    [xml]$xaml = $xamlText
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+    Initialize-PssChrome $w
+    $w.FindName('TitleText').Text = 'Send feedback - pxd Startup Scanner'
+    $f = @{}
+    foreach ($n in 'FormPage', 'ThanksPage', 'FbKind', 'FbSubject', 'FbMessage', 'FbName', 'FbEmail', 'FbInclude', 'FbPeek', 'FbPeekText', 'FbError', 'FbEarlier', 'FbEarlierList', 'FbCancel', 'FbSend', 'FbNumber', 'FbThanksText', 'FbLink', 'FbOpen', 'FbClose') { $f[$n] = $w.FindName($n) }
+    foreach ($k in $script:PssFeedbackKinds) { [void]$f.FbKind.Items.Add($k[1]) }
+    $f.FbKind.SelectedIndex = 0
+    $earlier = @((Get-PssFeedbackSaved).Tickets | Where-Object { $_.Link } | Select-Object -First 5)
+    if ($earlier.Count) {
+        $f.FbEarlier.Visibility = 'Visible'
+        foreach ($t in $earlier) {
+            $b = New-Object Windows.Controls.Button
+            $b.Content = "#$($t.Number)"; $b.Tag = [string]$t.Link; $b.ToolTip = [string]$t.Subject; $b.MinWidth = 0; $b.Padding = '8,2'; $b.Margin = '0,0,6,4'; $b.FontSize = 12
+            $b.Add_Click({ param($s) Open-PssFeedbackLink ([string]$s.Tag) })
+            [void]$f.FbEarlierList.Children.Add($b)
+        }
+    }
+    # Handlers run later, from the window's events: they reach the form through $script:PssFb (the window that's
+    # open), never through this function's own variables.
+    $script:PssFb = $f
+    $f.FbPeek.Add_Click({
+        $f = $script:PssFb
+        $show = $f.FbPeekText.Visibility -ne 'Visible'
+        $f.FbPeekText.Visibility = $(if ($show) { 'Visible' } else { 'Collapsed' })
+        if ($show) { $f.FbPeekText.Text = Get-PssFeedbackDiagnostics }
+        $f.FbPeek.Content = $(if ($show) { 'Hide' } else { "See what's sent" })
+    })
+    $f.FbCancel.Add_Click({ param($s) ([Windows.Window]::GetWindow($s)).Close() })
+    $f.FbClose.Add_Click({ param($s) ([Windows.Window]::GetWindow($s)).Close() })
+    $f.FbOpen.Add_Click({ Open-PssFeedbackLink $script:PssFb.FbLink.Text })
+    $f.FbSend.Add_Click({
+        $f = $script:PssFb
+        $f.FbError.Visibility = 'Collapsed'
+        if ($f.FbMessage.Text.Trim().Length -lt 5) {
+            $f.FbError.Text = "Please say a little about what happened or what you'd like."; $f.FbError.Visibility = 'Visible'; [void]$f.FbMessage.Focus(); return
+        }
+        $f.FbSend.IsEnabled = $false; $f.FbSend.Content = 'Sending...'
+        $script:PssFbSending = Start-PssFeedbackSend $f.FbKind.SelectedIndex $f.FbSubject.Text $f.FbMessage.Text $f.FbName.Text $f.FbEmail.Text ($f.FbInclude.IsChecked -eq $true)
+        # The window stays responsive while it sends: a timer looks for the answer.
+        $script:PssFbTimer = New-Object Windows.Threading.DispatcherTimer
+        $script:PssFbTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        $script:PssFbTimer.Add_Tick({
+            $sending = $script:PssFbSending; $f = $script:PssFb
+            if (-not $sending.Task.IsCompleted) { return }
+            $script:PssFbTimer.Stop()
+            try {
+                $sent = Complete-PssFeedbackSend $sending
+                $f.FbNumber.Text = "#$($sent.Number)"; $f.FbLink.Text = $sent.Link; $f.FbOpen.IsEnabled = [bool]$sent.Link
+                $f.FbThanksText.Text = $(if ($sending.Request.email) { "You'll get an email when there's an answer. You can also read and add to your ticket on its page:" } else { 'Answers appear on your ticket''s page. Keep the link; this app remembers it too.' })
+                $f.FormPage.Visibility = 'Collapsed'; $f.ThanksPage.Visibility = 'Visible'
+            } catch {
+                $f.FbError.Text = $_.Exception.Message; $f.FbError.Visibility = 'Visible'
+                $f.FbSend.IsEnabled = $true; $f.FbSend.Content = 'Send'
+            }
+        })
+        $script:PssFbTimer.Start()
+    })
+    if ($Snapshot) { [void](Save-PssWindowImage $w $Snapshot 520 700); return }
+    if ($Owner -and $Owner.IsVisible) { $w.Owner = $Owner; $w.WindowStartupLocation = 'CenterOwner' } else { $w.WindowStartupLocation = 'CenterScreen' }
+    $w.Add_Loaded({ param($s) [void]$s.FindName('FbMessage').Focus() })
+    $script:PssFeedbackWin = $w
+    $w.Show()
+}
+
 function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
     # -Snapshot <png>: render the window off-screen to an image instead of showing it (self-test, README screenshots)
     if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
@@ -3269,7 +3511,7 @@ function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
       <Button x:Name="BtnExport" DockPanel.Dock="Right" Margin="0">Export report</Button>
       <Button x:Name="BtnRescan" DockPanel.Dock="Right">Rescan</Button>
       <Button x:Name="BtnBackup" DockPanel.Dock="Right" ToolTip="Save or restore a full copy of the startup settings">Backup</Button>
-      <Button x:Name="BtnFeedback" DockPanel.Dock="Right" ToolTip="Report a problem, ask a question or suggest an idea at pxdtek.com/support. You get a ticket to follow.">Send feedback</Button>
+      <Button x:Name="BtnFeedback" DockPanel.Dock="Right" ToolTip="Report a problem, ask a question or suggest an idea. It goes to pxd support, and you get a ticket to follow.">Send feedback</Button>
     </DockPanel>
     <TextBlock x:Name="Banner" Grid.Row="2" Foreground="#FBBF24" Margin="0,0,0,6" TextWrapping="Wrap" Visibility="Collapsed"/>
     <TabControl x:Name="Tabs" Grid.Row="3" Background="Transparent" BorderThickness="0" Padding="0">
@@ -3695,7 +3937,7 @@ function Show-PssGui($Scan, [string]$Snapshot, [int]$SnapshotTab = 0) {
         if ($r.Message -notlike 'Read-only*' -and -not $state.Job) { & $startRescan }
     }
     # pxd App Standard rule 7: report a problem or idea to pxd support, which opens a ticket to follow.
-    $ui.BtnFeedback.Add_Click({ try { Start-Process 'https://pxdtek.com/support' } catch { } })
+    $ui.BtnFeedback.Add_Click({ param($s) Show-PssFeedback ([Windows.Window]::GetWindow($s)) })
     $ui.BtnBackup.Add_Click({
             $m = New-Object Windows.Controls.ContextMenu
             $items = @(
